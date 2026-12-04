@@ -4,6 +4,9 @@
 #include "smc_barrier.hpp"
 
 #include <dirent.h>
+#if defined(__x86_64__)
+#include <cpuid.h>
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -17,13 +20,28 @@ struct ggml_smc_barrier {
     ggml_smc_barrier(int n, unsigned flags, const int * groups) : impl(n, flags, groups) {}
 };
 
-// Layout of a role; false if the role has no barrier.
-//
-// main, as in aria: on AArch64 every code patch costs a system-serialized ic ivau, so
-// use the hybrid with no SMC at all (the fastest SmcBarrier on Neoverse-N1).
-// serial: on x86 the hybrid with one SMC release line released serial barriers fastest
-// in llama.cpp decode on a 4-socket Xeon (dubliner); on Neoverse-N1 the data release
-// of the main barrier was faster, so there is no separate serial barrier.
+#if defined(__x86_64__)
+static bool ggml_smc_cpu_is_intel(void) {
+    unsigned a, b, c, d;
+    if (!__get_cpuid(0, &a, &b, &c, &d)) {
+        return false;
+    }
+    char vendor[13];
+    memcpy(vendor + 0, &b, 4);
+    memcpy(vendor + 4, &d, 4);
+    memcpy(vendor + 8, &c, 4);
+    vendor[12] = 0;
+    return strcmp(vendor, "GenuineIntel") == 0;
+}
+#endif
+
+// Layout of a role; false if the role has no barrier. Defaults, from llama.cpp decode:
+//   AArch64  the hybrid with no SMC at all (data release): every code patch costs a
+//            system-serialized ic ivau, and it was the fastest release on Neoverse-N1
+//   Intel    the hybrid with one SMC release line (kHybrid | kPadded): the fastest for
+//            all barriers on a 4-socket Xeon (dubliner), serial ones and others alike
+//   other    kNumaPage | kAuto (x86)
+// No default uses a separate serial barrier.
 static bool ggml_smc_barrier_layout(enum ggml_smc_barrier_role role, unsigned * flags) {
     const char * env = getenv(role == GGML_SMC_BARRIER_SERIAL ? "GGML_SMC_BARRIER_SERIAL_FLAGS" : "GGML_SMC_BARRIER_FLAGS");
     if (env) {
@@ -33,14 +51,16 @@ static bool ggml_smc_barrier_layout(enum ggml_smc_barrier_role role, unsigned * 
         *flags = (unsigned) strtoul(env, NULL, 0);
         return true;
     }
+    if (role == GGML_SMC_BARRIER_SERIAL) {
+        return false;
+    }
 #if defined(__aarch64__)
     *flags = SmcBarrier::kHybrid | SmcBarrier::kDataRelease | SmcBarrier::kPadded | SmcBarrier::kBatch;
-    return role == GGML_SMC_BARRIER_MAIN;
 #else
-    *flags = role == GGML_SMC_BARRIER_SERIAL ? SmcBarrier::kHybrid | SmcBarrier::kPadded
-                                             : SmcBarrier::kNumaPage | SmcBarrier::kAuto;
-    return true;
+    *flags = ggml_smc_cpu_is_intel() ? SmcBarrier::kHybrid | SmcBarrier::kPadded
+                                     : SmcBarrier::kNumaPage | SmcBarrier::kAuto;
 #endif
+    return true;
 }
 
 // NUMA node of a CPU from sysfs (the nodeN entry in its directory), 0 if unknown

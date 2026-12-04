@@ -3652,8 +3652,14 @@ static void ggml_threadpool_smc_prepare(struct ggml_threadpool * tp, int n_threa
     // barrier, so each one is still called the same number of times by every thread
     tp->smc        = ggml_smc_barrier_new(n_threads, pinned ? cpus : NULL, GGML_SMC_BARRIER_MAIN);
     tp->smc_serial = ggml_smc_barrier_new(n_threads, pinned ? cpus : NULL, GGML_SMC_BARRIER_SERIAL);
-    GGML_LOG_DEBUG("%s: SMC barriers for %d threads, main flags 0x%x, serial flags 0x%x\n", __func__, n_threads,
-        tp->smc ? ggml_smc_barrier_flags(tp->smc) : 0, tp->smc_serial ? ggml_smc_barrier_flags(tp->smc_serial) : 0);
+    static bool logged = false;
+    if (!logged) {
+        // once per process, so runs record the layouts in use
+        GGML_LOG_INFO("%s: SMC barrier main %s 0x%x, serial %s 0x%x\n", __func__,
+            tp->smc ? "on" : "off (atomic barrier)", tp->smc ? ggml_smc_barrier_flags(tp->smc) : 0,
+            tp->smc_serial ? "on" : "off", tp->smc_serial ? ggml_smc_barrier_flags(tp->smc_serial) : 0);
+        logged = true;
+    }
 }
 #endif
 

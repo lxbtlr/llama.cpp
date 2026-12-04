@@ -12,11 +12,11 @@ struct ggml_smc_barrier;
 // A threadpool can use two barriers: the main one, and one for serial barriers, where
 // a single thread did all the work before the barrier and the others only wait for it
 // (serial -> broadcast). Their layouts are SmcBarrier flags:
-//   main    GGML_SMC_BARRIER_FLAGS, default kNumaPage | kAuto on x86 and
+//   main    GGML_SMC_BARRIER_FLAGS; default kHybrid | kPadded (flag arrivals, one SMC
+//           release line) on Intel, kNumaPage | kAuto on other x86, and
 //           kHybrid | kDataRelease | kPadded | kBatch on AArch64
 //   serial  GGML_SMC_BARRIER_SERIAL_FLAGS, or "off" for none (serial barriers then use
-//           the main one); default kHybrid | kPadded on x86 (flag arrivals, one SMC
-//           release line) and off on AArch64
+//           the main one); default off
 enum ggml_smc_barrier_role {
     GGML_SMC_BARRIER_MAIN,
     GGML_SMC_BARRIER_SERIAL,
