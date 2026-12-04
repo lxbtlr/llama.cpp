@@ -38,10 +38,13 @@ smc=$ROOT/build/$host-smc
 base_stats=$base-stats
 smc_stats=$smc-stats
 
-# AsmJit needs CMake >= 3.24; a newer CMake for this architecture can go in ROOT/deps/cmake-<arch>
-if [[ -x $ROOT/deps/cmake-$arch/bin/cmake ]]; then
-    PATH=$ROOT/deps/cmake-$arch/bin:$PATH
-fi
+# AsmJit needs CMake >= 3.24; a newer CMake for this architecture can go in ROOT/deps/cmake-<arch>.
+# Only the building modes use it: submit must not pass it to jobs on other architectures.
+use_deps_cmake() {
+    if [[ -x $ROOT/deps/cmake-$arch/bin/cmake ]]; then
+        PATH=$ROOT/deps/cmake-$arch/bin:$PATH
+    fi
+}
 
 log() { echo "[$(date +%H:%M:%S) $host] $*" >&2; }
 
@@ -89,6 +92,7 @@ case ${1:-} in
     setup)
         [[ -f $repo/ggml/src/ggml-cpu/smc_barrier/src/smc_barrier.cpp ]] || {
             echo "error: smc_barrier submodule missing: git -C $repo submodule update --init --recursive" >&2; exit 1; }
+        use_deps_cmake
         setup_asmjit
         setup_build "$base"
         setup_build "$smc" -DGGML_CPU_SMC_BARRIER=ON -DGGML_CPU_SMC_ASMJIT_ROOT="$asmjit"
@@ -111,6 +115,7 @@ case ${1:-} in
         # per-barrier timestamps: builds with GGML_CPU_BARRIER_STATS=ON, built inside the job
         shift
         log "slurm job ${SLURM_JOB_ID:-none}, $(nproc) cpus usable: $(taskset -cp $$ | sed 's/.*: //')"
+        use_deps_cmake
         setup_build "$base_stats" -DGGML_CPU_BARRIER_STATS=ON
         setup_build "$smc_stats" -DGGML_CPU_BARRIER_STATS=ON -DGGML_CPU_SMC_BARRIER=ON -DGGML_CPU_SMC_ASMJIT_ROOT="$asmjit"
         if [[ -z ${MODELS:-} ]]; then
