@@ -714,6 +714,43 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
             )
     endif()
 
+    if (GGML_CPU_SMC_BARRIER)
+        if (GGML_OPENMP_ENABLED)
+            message(FATAL_ERROR "GGML_CPU_SMC_BARRIER requires GGML_OPENMP=OFF")
+        endif()
+
+        # SmcBarrier comes from the ggml-cpu/smc_barrier submodule and JITs its code with AsmJit
+        find_library(SMC_ASMJIT_LIB NAMES libasmjit.a
+                     PATHS ${GGML_CPU_SMC_ASMJIT_ROOT}/lib ${GGML_CPU_SMC_ASMJIT_ROOT}/lib64 NO_DEFAULT_PATH)
+        if (NOT SMC_ASMJIT_LIB)
+            message(FATAL_ERROR "GGML_CPU_SMC_BARRIER needs libasmjit.a in GGML_CPU_SMC_ASMJIT_ROOT/lib or lib64 (GGML_CPU_SMC_ASMJIT_ROOT='${GGML_CPU_SMC_ASMJIT_ROOT}')")
+        endif()
+
+        set(SMC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/ggml-cpu/smc_barrier)
+        if (NOT EXISTS ${SMC_DIR}/src/smc_barrier.cpp)
+            message(FATAL_ERROR "smc_barrier submodule missing, run: git submodule update --init ggml/src/ggml-cpu/smc_barrier")
+        endif()
+
+        # one library shared by all CPU variants
+        if (NOT TARGET ggml-smc-barrier)
+            add_library(ggml-smc-barrier STATIC
+                ${SMC_DIR}/src/smc_barrier.cpp
+                ${SMC_DIR}/src/smc_barrier_a64.cpp)
+            target_include_directories(ggml-smc-barrier PUBLIC ${SMC_DIR}/include PRIVATE ${GGML_CPU_SMC_ASMJIT_ROOT}/include)
+            target_compile_definitions(ggml-smc-barrier PRIVATE ASMJIT_STATIC)
+            target_compile_features(ggml-smc-barrier PRIVATE cxx_std_20)
+            target_link_libraries(ggml-smc-barrier PRIVATE ${SMC_ASMJIT_LIB} rt)
+            set_target_properties(ggml-smc-barrier PROPERTIES POSITION_INDEPENDENT_CODE ON)
+        endif()
+
+        target_link_libraries(${GGML_CPU_NAME} PRIVATE ggml-smc-barrier)
+        target_compile_definitions(${GGML_CPU_NAME} PRIVATE GGML_USE_CPU_SMC_BARRIER)
+
+        list(APPEND GGML_CPU_SOURCES
+            ggml-cpu/smc-barrier.cpp
+            ggml-cpu/smc-barrier.h)
+    endif()
+
     message(STATUS "Adding CPU backend variant ${GGML_CPU_NAME}: ${ARCH_FLAGS} ${ARCH_DEFINITIONS}")
     target_sources(${GGML_CPU_NAME} PRIVATE ${GGML_CPU_SOURCES})
     target_compile_options(${GGML_CPU_NAME} PRIVATE ${ARCH_FLAGS})

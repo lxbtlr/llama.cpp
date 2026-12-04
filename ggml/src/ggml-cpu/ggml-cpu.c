@@ -43,6 +43,10 @@
 #include <omp.h>
 #endif
 
+#ifdef GGML_USE_CPU_SMC_BARRIER
+#include "smc-barrier.h"
+#endif
+
 #if defined(__ARM_FEATURE_SVE) || defined(__ARM_FEATURE_MATMUL_INT8)
 #undef GGML_USE_LLAMAFILE
 #endif
@@ -500,6 +504,11 @@ struct ggml_threadpool {
     atomic_int GGML_CACHE_ALIGN n_barrier_passed;
     atomic_int GGML_CACHE_ALIGN current_chunk; // currently processing chunk during Mat_Mul, shared between all the threads.
 
+#ifdef GGML_USE_CPU_SMC_BARRIER
+    struct ggml_smc_barrier * smc; // SMC barrier for smc_n threads, NULL: use the atomic barrier
+    int smc_n;                     // thread count smc was built for (0: not built yet)
+#endif
+
     // these are atomic as an annotation for thread-sanitizer
     atomic_bool stop;         // Used for stopping the threadpool altogether
     atomic_bool pause;        // Used for pausing the threadpool or individual threads
@@ -582,6 +591,12 @@ struct ggml_state {
 
 static struct ggml_state g_state = {0};
 
+#ifdef GGML_USE_CPU_SMC_BARRIER
+// index of the calling thread in its threadpool, set by ggml_graph_compute_thread;
+// ggml_barrier callers only pass the threadpool
+static _Thread_local int ggml_smc_tid;
+#endif
+
 void ggml_barrier(struct ggml_threadpool * tp) {
     int n_threads = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
     if (n_threads == 1) {
@@ -591,6 +606,13 @@ void ggml_barrier(struct ggml_threadpool * tp) {
 #ifdef GGML_USE_OPENMP
     #pragma omp barrier
 #else
+#ifdef GGML_USE_CPU_SMC_BARRIER
+    if (tp->smc) {
+        ggml_smc_barrier_wait(tp->smc, ggml_smc_tid);
+        return;
+    }
+#endif
+
     int n_passed = atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed);
 
     // enter barrier (full seq-cst fence)
@@ -2920,6 +2942,10 @@ void ggml_threadpool_free(struct ggml_threadpool* threadpool) {
     ggml_cond_destroy(&threadpool->cond);
 #endif // GGML_USE_OPENMP
 
+#ifdef GGML_USE_CPU_SMC_BARRIER
+    ggml_smc_barrier_free(threadpool->smc);
+#endif
+
     const size_t workers_size = sizeof(struct ggml_compute_state) * n_threads;
     ggml_aligned_free(threadpool->workers, workers_size);
     ggml_aligned_free(threadpool, sizeof(struct ggml_threadpool));
@@ -3262,6 +3288,10 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     const struct ggml_cgraph * cgraph = tp->cgraph;
     const struct ggml_cplan  * cplan  = tp->cplan;
 
+#ifdef GGML_USE_CPU_SMC_BARRIER
+    ggml_smc_tid = state->ith;
+#endif
+
 #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
     ggml_backend_cpu_riscv64_spacemit_set_numa_thread_affinity(state->ith);
 #else
@@ -3468,6 +3498,46 @@ static void ggml_graph_compute_kickoff(struct ggml_threadpool * threadpool, int 
 
 #endif // GGML_USE_OPENMP
 
+#ifdef GGML_USE_CPU_SMC_BARRIER
+// (Re)build the SMC barrier when the number of threads of the next graph changes.
+// Called before the kickoff, while no worker is inside a barrier. Single-thread
+// graphs never reach the barrier, so they keep the one built for n threads.
+static void ggml_threadpool_smc_prepare(struct ggml_threadpool * tp, int n_threads) {
+    if (n_threads == 1 || tp->smc_n == n_threads) {
+        return;
+    }
+
+    ggml_smc_barrier_free(tp->smc);
+    tp->smc_n = n_threads;
+
+    // CPU of each worker, if every worker is pinned to exactly one (--cpu-strict)
+    int  cpus[GGML_MAX_N_THREADS];
+    bool pinned = true;
+    for (int j = 0; j < n_threads && pinned; j++) {
+        int cpu = -1;
+        for (int i = 0; i < GGML_MAX_N_THREADS; i++) {
+            if (tp->workers[j].cpumask[i]) {
+                cpu = cpu < 0 ? i : GGML_MAX_N_THREADS;
+            }
+        }
+        pinned  = cpu >= 0 && cpu < GGML_MAX_N_THREADS;
+        cpus[j] = cpu;
+    }
+
+    static bool warned = false;
+    if (!pinned && !warned) {
+        // the SMC spin never yields; unpinned or oversubscribed threads wait out scheduler slices
+        GGML_LOG_WARN("%s: SMC barrier with threads not pinned to one CPU each, use --cpu-strict 1\n", __func__);
+        warned = true;
+    }
+
+    tp->smc = ggml_smc_barrier_new(n_threads, pinned ? cpus : NULL);
+    if (tp->smc) {
+        GGML_LOG_DEBUG("%s: SMC barrier for %d threads, flags 0x%x\n", __func__, n_threads, ggml_smc_barrier_flags(tp->smc));
+    }
+}
+#endif
+
 static struct ggml_threadpool * ggml_threadpool_new_impl(
     struct ggml_threadpool_params * tpp,
                struct ggml_cgraph * cgraph,
@@ -3482,6 +3552,10 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
         threadpool->n_barrier        = 0;
         threadpool->n_barrier_passed = 0;
         threadpool->current_chunk    = 0;
+#ifdef GGML_USE_CPU_SMC_BARRIER
+        threadpool->smc              = NULL;
+        threadpool->smc_n            = 0;
+#endif
         threadpool->stop             = false;
         threadpool->pause            = tpp->paused;
         threadpool->abort            = -1;
@@ -3602,6 +3676,10 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         GGML_LOG_WARN("cplan requested more threads (%d) than available (%d)\n", n_threads, threadpool->n_threads);
         n_threads = threadpool->n_threads;
     }
+
+#ifdef GGML_USE_CPU_SMC_BARRIER
+    ggml_threadpool_smc_prepare(threadpool, n_threads);
+#endif
 
     // Kick all threads to start the new graph
     ggml_graph_compute_kickoff(threadpool, n_threads);
