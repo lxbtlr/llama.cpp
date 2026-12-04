@@ -11,6 +11,50 @@
 
 #define MAX_NARGS 2
 
+// CPUs to pin the threadpool to (strict, one thread per CPU in order); empty: default affinity
+static std::vector<int> g_cpus;
+
+// parse a CPU list like "0-15" or "0,2,4-7"
+static std::vector<int> parse_cpus(const char * s) {
+    std::vector<int> cpus;
+    while (*s) {
+        char * end;
+        int lo = (int) std::strtol(s, &end, 10);
+        int hi = lo;
+        if (*end == '-') {
+            hi = (int) std::strtol(end + 1, &end, 10);
+        }
+        for (int c = lo; c <= hi; c++) {
+            cpus.push_back(c);
+        }
+        s = *end == ',' ? end + 1 : end;
+        if (end == s && *s) {
+            fprintf(stderr, "bad cpu list\n");
+            exit(1);
+        }
+    }
+    return cpus;
+}
+
+static struct ggml_threadpool_params test_tpp(int n_threads) {
+    struct ggml_threadpool_params tpp = ggml_threadpool_params_default(n_threads);
+    if (!g_cpus.empty()) {
+        if ((int) g_cpus.size() < n_threads) {
+            fprintf(stderr, "cpu list has %d cpus, need %d\n", (int) g_cpus.size(), n_threads);
+            exit(1);
+        }
+        for (int c : g_cpus) {
+            if (c < 0 || c >= GGML_MAX_N_THREADS) {
+                fprintf(stderr, "cpu %d out of range\n", c);
+                exit(1);
+            }
+            tpp.cpumask[c] = true;
+        }
+        tpp.strict_cpu = true;
+    }
+    return tpp;
+}
+
 static void test_barrier(int n_threads, int n_rounds) {
     struct ggml_init_params params = {
         /* .mem_size   = */ 1024*1024*1024,
@@ -37,7 +81,7 @@ static void test_barrier(int n_threads, int n_rounds) {
     int n_nodes = ggml_graph_n_nodes(gf);
 
     // Create threadpool
-    struct ggml_threadpool_params tpp  = ggml_threadpool_params_default(n_threads);
+    struct ggml_threadpool_params tpp  = test_tpp(n_threads);
     struct ggml_threadpool* threadpool = ggml_threadpool_new(&tpp);
     if (!threadpool) {
         fprintf(stderr, "threadpool create failed : n_threads %d\n", n_threads);
@@ -105,7 +149,7 @@ static void test_active(int n_threads, int n_rounds) {
     int n_nodes = ggml_graph_n_nodes(gf);
 
     // Create threadpool
-    struct ggml_threadpool_params tpp  = ggml_threadpool_params_default(n_threads);
+    struct ggml_threadpool_params tpp  = test_tpp(n_threads);
     struct ggml_threadpool* threadpool = ggml_threadpool_new(&tpp);
     if (!threadpool) {
         fprintf(stderr, "threadpool create failed : n_threads %d\n", n_threads);
@@ -178,7 +222,7 @@ static void test_multi_graph(int n_threads, int n_rounds) {
 
 
     // Create threadpool
-    struct ggml_threadpool_params tpp  = ggml_threadpool_params_default(n_threads);
+    struct ggml_threadpool_params tpp  = test_tpp(n_threads);
     struct ggml_threadpool* threadpool = ggml_threadpool_new(&tpp);
     if (!threadpool) {
         fprintf(stderr, "threadpool create failed : n_threads %d\n", n_threads);
@@ -224,6 +268,10 @@ int main(int argc, char *argv[]) {
 
     if (argc > 2) {
         n_rounds  = std::atoi(argv[2]);
+    }
+
+    if (argc > 3) {
+        g_cpus = parse_cpus(argv[3]);
     }
 
     test_barrier(n_threads, n_rounds);
