@@ -153,6 +153,7 @@ option(GGML_CPU_REPACK       "ggml: use runtime weight conversion of Q4_0 to Q4_
 option(GGML_CPU_KLEIDIAI     "ggml: use KleidiAI optimized kernels if applicable" OFF)
 option(GGML_CPU_SMC_BARRIER  "ggml: use the self-modifying-code barrier (requires GGML_OPENMP=OFF and AsmJit)" OFF)
 set(GGML_CPU_SMC_ASMJIT_ROOT "" CACHE PATH "ggml: AsmJit install prefix for GGML_CPU_SMC_BARRIER (static, PIC)")
+option(GGML_CPU_BARRIER_STATS "ggml: record per-barrier timestamps when GGML_BARRIER_STATS is set (requires GGML_OPENMP=OFF)" OFF)
 option(GGML_SSE42            "ggml: enable SSE 4.2"          ${INS_ENB})
 option(GGML_AVX              "ggml: enable AVX"              ${INS_ENB})
 option(GGML_AVX_VNNI         "ggml: enable AVX-VNNI"         OFF)

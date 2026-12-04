@@ -47,6 +47,10 @@
 #include "smc-barrier.h"
 #endif
 
+#ifdef GGML_USE_CPU_BARRIER_STATS
+#include "barrier-stats.h"
+#endif
+
 #if defined(__ARM_FEATURE_SVE) || defined(__ARM_FEATURE_MATMUL_INT8)
 #undef GGML_USE_LLAMAFILE
 #endif
@@ -509,6 +513,10 @@ struct ggml_threadpool {
     int smc_n;                     // thread count smc was built for (0: not built yet)
 #endif
 
+#ifdef GGML_USE_CPU_BARRIER_STATS
+    struct ggml_barrier_stats * stats; // NULL unless GGML_BARRIER_STATS is set
+#endif
+
     // these are atomic as an annotation for thread-sanitizer
     atomic_bool stop;         // Used for stopping the threadpool altogether
     atomic_bool pause;        // Used for pausing the threadpool or individual threads
@@ -591,24 +599,28 @@ struct ggml_state {
 
 static struct ggml_state g_state = {0};
 
-#ifdef GGML_USE_CPU_SMC_BARRIER
+#if defined(GGML_USE_CPU_SMC_BARRIER) || defined(GGML_USE_CPU_BARRIER_STATS)
 // index of the calling thread in its threadpool, set by ggml_graph_compute_thread;
 // ggml_barrier callers only pass the threadpool
-static _Thread_local int ggml_smc_tid;
+static _Thread_local int ggml_cpu_ith;
 #endif
 
-void ggml_barrier(struct ggml_threadpool * tp) {
-    int n_threads = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
-    if (n_threads == 1) {
-        return;
-    }
+#ifdef GGML_USE_CPU_BARRIER_STATS
+// node being computed by the calling thread, and whether it is inside the op (internal barriers)
+static _Thread_local int  ggml_cpu_stats_node;
+static _Thread_local int  ggml_cpu_stats_op;
+static _Thread_local bool ggml_cpu_stats_in_op;
+#endif
 
+static inline void ggml_barrier_impl(struct ggml_threadpool * tp, int n_threads) {
 #ifdef GGML_USE_OPENMP
+    UNUSED(tp);
+    UNUSED(n_threads);
     #pragma omp barrier
 #else
 #ifdef GGML_USE_CPU_SMC_BARRIER
     if (tp->smc) {
-        ggml_smc_barrier_wait(tp->smc, ggml_smc_tid);
+        ggml_smc_barrier_wait(tp->smc, ggml_cpu_ith);
         return;
     }
 #endif
@@ -640,6 +652,28 @@ void ggml_barrier(struct ggml_threadpool * tp) {
     atomic_thread_fence(memory_order_seq_cst);
     #endif
 #endif
+}
+
+void ggml_barrier(struct ggml_threadpool * tp) {
+    int n_threads = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
+    if (n_threads == 1) {
+        return;
+    }
+
+#ifdef GGML_USE_CPU_BARRIER_STATS
+    struct ggml_barrier_stats * stats = tp->stats;
+    if (stats && stats->active) {
+        const uint64_t arrive = ggml_barrier_stats_now();
+        ggml_barrier_impl(tp, n_threads);
+        const uint64_t leave = ggml_barrier_stats_now();
+        ggml_barrier_stats_record(stats, ggml_cpu_ith,
+            ggml_cpu_stats_in_op ? GGML_BARRIER_STATS_INTERNAL : GGML_BARRIER_STATS_NODE,
+            ggml_cpu_stats_node, ggml_cpu_stats_op, arrive, leave);
+        return;
+    }
+#endif
+
+    ggml_barrier_impl(tp, n_threads);
 }
 
 void ggml_threadpool_chunk_set(struct ggml_threadpool * tp, int value) {
@@ -2946,6 +2980,10 @@ void ggml_threadpool_free(struct ggml_threadpool* threadpool) {
     ggml_smc_barrier_free(threadpool->smc);
 #endif
 
+#ifdef GGML_USE_CPU_BARRIER_STATS
+    ggml_barrier_stats_free(threadpool->stats);
+#endif
+
     const size_t workers_size = sizeof(struct ggml_compute_state) * n_threads;
     ggml_aligned_free(threadpool->workers, workers_size);
     ggml_aligned_free(threadpool, sizeof(struct ggml_threadpool));
@@ -3288,8 +3326,15 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     const struct ggml_cgraph * cgraph = tp->cgraph;
     const struct ggml_cplan  * cplan  = tp->cplan;
 
-#ifdef GGML_USE_CPU_SMC_BARRIER
-    ggml_smc_tid = state->ith;
+#if defined(GGML_USE_CPU_SMC_BARRIER) || defined(GGML_USE_CPU_BARRIER_STATS)
+    ggml_cpu_ith = state->ith;
+#endif
+
+#ifdef GGML_USE_CPU_BARRIER_STATS
+    if (tp->stats && tp->stats->active) {
+        const uint64_t t = ggml_barrier_stats_now();
+        ggml_barrier_stats_record(tp->stats, state->ith, GGML_BARRIER_STATS_START, -1, GGML_OP_NONE, t, t);
+    }
 #endif
 
 #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
@@ -3325,6 +3370,12 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             continue;
         }
 
+#ifdef GGML_USE_CPU_BARRIER_STATS
+        ggml_cpu_stats_node  = node_n;
+        ggml_cpu_stats_op    = node->op;
+        ggml_cpu_stats_in_op = true;
+#endif
+
         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
         // Try fused ops, fall back to normal compute
         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
@@ -3333,6 +3384,10 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         } else {
             ggml_compute_forward(&params, node);
         }
+
+#ifdef GGML_USE_CPU_BARRIER_STATS
+        ggml_cpu_stats_in_op = false;
+#endif
 
         if (state->ith == 0 && cplan->abort_callback &&
                 cplan->abort_callback(cplan->abort_callback_data)) {
@@ -3556,6 +3611,9 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
         threadpool->smc              = NULL;
         threadpool->smc_n            = 0;
 #endif
+#ifdef GGML_USE_CPU_BARRIER_STATS
+        threadpool->stats            = ggml_barrier_stats_new(tpp->n_threads);
+#endif
         threadpool->stop             = false;
         threadpool->pause            = tpp->paused;
         threadpool->abort            = -1;
@@ -3679,6 +3737,12 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 
 #ifdef GGML_USE_CPU_SMC_BARRIER
     ggml_threadpool_smc_prepare(threadpool, n_threads);
+#endif
+
+#ifdef GGML_USE_CPU_BARRIER_STATS
+    if (threadpool->stats) {
+        ggml_barrier_stats_graph_begin(threadpool->stats, n_threads);
+    }
 #endif
 
     // Kick all threads to start the new graph

@@ -13,6 +13,9 @@
 #   tg       llama-bench token generation (-p 0 -n N): batch 1, barrier sensitive
 #   pp       llama-bench prompt processing (-p N -n 0): compute bound, the control
 #   check    greedy llama-completion output must be identical for every build/layout
+#   stats    (not in the default) per-barrier timestamps from GGML_CPU_BARRIER_STATS=ON builds:
+#            llama-bench tg on the first model, then scripts/barrier-stats.py per thread count
+#            (GGML_BARRIER_STATS_SKIP / _GRAPHS pick the recorded graphs, default 8 / 16)
 #
 # Every run pins one thread per CPU (--cpu-strict 1) to the first T CPUs of the CPU
 # list, by default the first SMT thread of each physical core, NUMA node by node.
@@ -30,7 +33,7 @@ usage: $0 -B BASE_BUILD -S SMC_BUILD -m MODEL[,MODEL] [options]
   -t LIST     thread counts (default: 1,2,4,... up to the CPU count, plus the CPU count)
   -c CPUS     CPU list to pin to, e.g. 0-15 or 0,2,4 (default: one CPU per physical core)
   -L LIST     SMC layouts: default and/or GGML_SMC_BARRIER_FLAGS values (default: default)
-  -k LIST     steps: barrier,tg,pp,check (default: all)
+  -k LIST     steps: barrier,tg,pp,check,stats (default: barrier,tg,pp,check)
   -r N        llama-bench repetitions (default: 10)
   -n N        tokens generated for tg and check (default: 128)
   -p N        prompt tokens for pp (default: 512)
@@ -222,6 +225,34 @@ if has_step check; then
     (( status == 0 )) || log "check: outputs differ"
 fi
 
+# --- stats: per-barrier timestamps ------------------------------------------
+
+if has_step stats; then
+    model=${models%%,*}
+    export GGML_BARRIER_STATS_SKIP=${GGML_BARRIER_STATS_SKIP:-8}
+    export GGML_BARRIER_STATS_GRAPHS=${GGML_BARRIER_STATS_GRAPHS:-16}
+    # enough decode steps to cover the recorded graphs after the warmup
+    n_stats=$(( GGML_BARRIER_STATS_SKIP + GGML_BARRIER_STATS_GRAPHS + 8 ))
+    mkdir -p "$out/stats"
+    : > "$out/stats.log"
+    for t in ${threads//,/ }; do
+        (( t > 1 )) || continue
+        specs=()
+        for cfg in "${configs[@]}"; do
+            read -r name dir layout <<< "$cfg"
+            log "stats $name t=$t"
+            prefix="$out/stats/$name-t$t"
+            GGML_BARRIER_STATS=$prefix run_cfg "$layout" "$dir/bin/llama-bench" -m "$model" -t "$t" \
+                -C "$(mask_for "$t")" --cpu-strict 1 --poll "$poll" -r 1 -p 0 -n "$n_stats" -o csv \
+                > /dev/null 2>> "$out/stats.log"
+            csv=$(ls "$prefix"-*.csv)
+            [[ $(echo "$csv" | wc -l) == 1 ]] || { echo "error: expected one stats file for $prefix" >&2; exit 1; }
+            specs+=("$name=$csv")
+        done
+        python3 "$(dirname "$0")/barrier-stats.py" "${specs[@]}" > "$out/stats-t$t.md" 2>> "$out/stats.log"
+    done
+fi
+
 # --- summary ----------------------------------------------------------------
 
 {
@@ -287,7 +318,15 @@ fi
         echo "## greedy output check ($(basename "${models%%,*}"), $n_gen tokens)"
         echo
         sed 's/^/- /' "$out/check.txt"
+        echo
     fi
+
+    for f in "$out"/stats-t*.md; do
+        [[ -s $f ]] || continue
+        echo "# Barrier stats, $(basename "$f" .md | sed 's/stats-t/threads /') ($(basename "${models%%,*}"))"
+        echo
+        sed 's/^## /### /' "$f"
+    done
 } > "$out/summary.md"
 
 log "done: $out/summary.md"

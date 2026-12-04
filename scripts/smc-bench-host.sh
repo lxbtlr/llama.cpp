@@ -8,12 +8,15 @@
 #   ROOT/deps/asmjit               AsmJit source at ASMJIT_REV
 #   ROOT/deps/asmjit-<arch>        static PIC AsmJit install, one per architecture
 #   ROOT/build/<host>-base|smc     stock and GGML_CPU_SMC_BARRIER builds (GGML_OPENMP=OFF)
+#   ROOT/build/<host>-*-stats      the same with GGML_CPU_BARRIER_STATS=ON (built by "stats")
 #   ROOT/models/*.gguf             models (smc-bench.sh -m)
 #   ROOT/results/<host>-<time>/    smc-bench.sh output
 #
 # usage: smc-bench-host.sh setup
 #        smc-bench-host.sh submit NODE [smc-bench.sh options]   (exclusive Slurm job running "run" on NODE)
+#        smc-bench-host.sh submit NODE stats [smc-bench.sh options]   (the same, running "stats")
 #        smc-bench-host.sh run [smc-bench.sh options, e.g. -t 2,4,8 -L default,0x81]
+#        smc-bench-host.sh stats [smc-bench.sh options]   (build the stats builds, run the stats step)
 #
 # ROOT defaults to the parent of this repo; MODELS (comma-separated) to every
 # ROOT/models/*.gguf, smallest first.
@@ -32,6 +35,8 @@ asmjit_src=$ROOT/deps/asmjit
 asmjit=$ROOT/deps/asmjit-$arch
 base=$ROOT/build/$host-base
 smc=$ROOT/build/$host-smc
+base_stats=$base-stats
+smc_stats=$smc-stats
 
 # AsmJit needs CMake >= 3.24; a newer CMake for this architecture can go in ROOT/deps/cmake-<arch>
 if [[ -x $ROOT/deps/cmake-$arch/bin/cmake ]]; then
@@ -90,13 +95,29 @@ case ${1:-} in
         log "setup done: $base $smc"
         ;;
     submit)
-        # run on NODE as an exclusive Slurm job (whole node, all memory)
+        # run (or stats) on NODE as an exclusive Slurm job (whole node, all memory)
         shift
-        node=${1:?usage: smc-bench-host.sh submit NODE [smc-bench.sh options]}; shift
+        node=${1:?usage: smc-bench-host.sh submit NODE [stats] [smc-bench.sh options]}; shift
+        mode=run
+        if [[ ${1:-} == stats ]]; then
+            mode=stats; shift
+        fi
         mkdir -p "$ROOT/results"
         sbatch --exclusive --mem=0 --nodelist="$node" --partition="${PARTITION:-cheese}" \
-            --job-name="smc-bench-$node" --output="$ROOT/results/slurm-%x-%j.out" \
-            --wrap="$(printf '%q ' "$repo/scripts/smc-bench-host.sh" run "$@")"
+            --job-name="smc-$mode-$node" --output="$ROOT/results/slurm-%x-%j.out" \
+            --wrap="$(printf '%q ' "$repo/scripts/smc-bench-host.sh" "$mode" "$@")"
+        ;;
+    stats)
+        # per-barrier timestamps: builds with GGML_CPU_BARRIER_STATS=ON, built inside the job
+        shift
+        log "slurm job ${SLURM_JOB_ID:-none}, $(nproc) cpus usable: $(taskset -cp $$ | sed 's/.*: //')"
+        setup_build "$base_stats" -DGGML_CPU_BARRIER_STATS=ON
+        setup_build "$smc_stats" -DGGML_CPU_BARRIER_STATS=ON -DGGML_CPU_SMC_BARRIER=ON -DGGML_CPU_SMC_ASMJIT_ROOT="$asmjit"
+        if [[ -z ${MODELS:-} ]]; then
+            MODELS=$(ls -S -r "$ROOT"/models/*.gguf | head -1)
+        fi
+        out=$ROOT/results/$host-stats-$(date +%Y%m%dT%H%M%S)
+        exec "$repo/scripts/smc-bench.sh" -B "$base_stats" -S "$smc_stats" -m "$MODELS" -o "$out" -k stats "$@"
         ;;
     run)
         shift

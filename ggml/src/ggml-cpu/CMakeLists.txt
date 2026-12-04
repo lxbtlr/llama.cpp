@@ -751,6 +751,18 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
             ggml-cpu/smc-barrier.h)
     endif()
 
+    if (GGML_CPU_BARRIER_STATS)
+        if (GGML_OPENMP_ENABLED)
+            message(FATAL_ERROR "GGML_CPU_BARRIER_STATS requires GGML_OPENMP=OFF")
+        endif()
+
+        target_compile_definitions(${GGML_CPU_NAME} PRIVATE GGML_USE_CPU_BARRIER_STATS)
+
+        list(APPEND GGML_CPU_SOURCES
+            ggml-cpu/barrier-stats.c
+            ggml-cpu/barrier-stats.h)
+    endif()
+
     message(STATUS "Adding CPU backend variant ${GGML_CPU_NAME}: ${ARCH_FLAGS} ${ARCH_DEFINITIONS}")
     target_sources(${GGML_CPU_NAME} PRIVATE ${GGML_CPU_SOURCES})
     target_compile_options(${GGML_CPU_NAME} PRIVATE ${ARCH_FLAGS})
