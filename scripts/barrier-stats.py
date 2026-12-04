@@ -35,7 +35,7 @@ def load(path):
             tid = int(r["tid"])
             if r["kind"] == "start":
                 cur[tid] = g
-            recs[cur.get(tid, g)][tid].append((r["kind"], int(r["node"]), r["op"], a, l))
+            recs[cur.get(tid, g)][tid].append((r["kind"], int(r["node"]), r["op"], a, l, r.get("serial", "?")))
     return kicks, recs
 
 
@@ -84,6 +84,7 @@ def analyze(path, work_ns):
             last = max(arrive)
             b = {
                 "kind": rows[0][0], "op": rows[0][2], "node": rows[0][1],
+                "serial": {"1": "serial", "0": "other"}.get(rows[0][5], "?"),
                 "working": sum(w > work_ns for w in work),
                 "imbalance": last - min(arrive),
                 "release_mean": statistics.fmean(leave) - last,
@@ -151,17 +152,33 @@ def main():
                   f"{100 * sum(b['release_max'] for b in v) / total_rel:.0f}% |")
     print()
 
-    print("## By op before the barrier (per decode step: count, then means)")
+    print("## By barrier class (serial: classified as one thread working before it; per decode step)")
     print()
-    print("| config | op | kind | barriers | threads working | release mean ns | release max ns | imbalance ns |")
+    print("| config | class | barriers | threads working | release mean ns | release max ns | imbalance ns | release time per step µs |")
     print("|---|---|---|---|---|---|---|---|")
     for label, graphs, barriers in runs:
         ng = len(graphs)
         groups = defaultdict(list)
         for b in barriers:
-            groups[(b["op"], b["kind"])].append(b)
-        for (op, kind), v in sorted(groups.items(), key=lambda kv: -len(kv[1])):
-            print(f"| {label} | {op} | {kind} | {len(v) / ng:.0f} | {statistics.fmean(b['working'] for b in v):.1f} | "
+            groups[b["serial"]].append(b)
+        for cls in sorted(groups):
+            v = groups[cls]
+            print(f"| {label} | {cls} | {len(v) / ng:.0f} | {statistics.fmean(b['working'] for b in v):.1f} | "
+                  f"{statistics.fmean(b['release_mean'] for b in v):.0f} | {statistics.fmean(b['release_max'] for b in v):.0f} | "
+                  f"{statistics.fmean(b['imbalance'] for b in v):.0f} | {us(sum(b['release_mean'] for b in v) / ng)} |")
+    print()
+
+    print("## By op before the barrier (per decode step: count, then means)")
+    print()
+    print("| config | op | kind | class | barriers | threads working | release mean ns | release max ns | imbalance ns |")
+    print("|---|---|---|---|---|---|---|---|---|")
+    for label, graphs, barriers in runs:
+        ng = len(graphs)
+        groups = defaultdict(list)
+        for b in barriers:
+            groups[(b["op"], b["kind"], b["serial"])].append(b)
+        for (op, kind, cls), v in sorted(groups.items(), key=lambda kv: -len(kv[1])):
+            print(f"| {label} | {op} | {kind} | {cls} | {len(v) / ng:.0f} | {statistics.fmean(b['working'] for b in v):.1f} | "
                   f"{statistics.fmean(b['release_mean'] for b in v):.0f} | {statistics.fmean(b['release_max'] for b in v):.0f} | "
                   f"{statistics.fmean(b['imbalance'] for b in v):.0f} |")
     print()

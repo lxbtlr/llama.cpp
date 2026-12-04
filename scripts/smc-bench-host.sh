@@ -127,6 +127,10 @@ case ${1:-} in
     run)
         shift
         log "slurm job ${SLURM_JOB_ID:-none}, $(nproc) cpus usable: $(taskset -cp $$ | sed 's/.*: //')"
+        # bring both builds up to date with the checkout, inside the job (incremental)
+        use_deps_cmake
+        setup_build "$base"
+        setup_build "$smc" -DGGML_CPU_SMC_BARRIER=ON -DGGML_CPU_SMC_ASMJIT_ROOT="$asmjit"
         if [[ -z ${MODELS:-} ]]; then
             MODELS=$(ls -S -r "$ROOT"/models/*.gguf | paste -sd, -)
         fi

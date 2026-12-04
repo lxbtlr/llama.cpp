@@ -17,13 +17,29 @@ struct ggml_smc_barrier {
     ggml_smc_barrier(int n, unsigned flags, const int * groups) : impl(n, flags, groups) {}
 };
 
-// default layout, as in aria: on AArch64 every code patch costs a system-serialized
-// ic ivau, so use the hybrid with no SMC at all (the fastest SmcBarrier on Neoverse-N1)
-static unsigned ggml_smc_barrier_default_flags(void) {
+// Layout of a role; false if the role has no barrier.
+//
+// main, as in aria: on AArch64 every code patch costs a system-serialized ic ivau, so
+// use the hybrid with no SMC at all (the fastest SmcBarrier on Neoverse-N1).
+// serial: on x86 the hybrid with one SMC release line released serial barriers fastest
+// in llama.cpp decode on a 4-socket Xeon (dubliner); on Neoverse-N1 the data release
+// of the main barrier was faster, so there is no separate serial barrier.
+static bool ggml_smc_barrier_layout(enum ggml_smc_barrier_role role, unsigned * flags) {
+    const char * env = getenv(role == GGML_SMC_BARRIER_SERIAL ? "GGML_SMC_BARRIER_SERIAL_FLAGS" : "GGML_SMC_BARRIER_FLAGS");
+    if (env) {
+        if (strcmp(env, "off") == 0) {
+            return false;
+        }
+        *flags = (unsigned) strtoul(env, NULL, 0);
+        return true;
+    }
 #if defined(__aarch64__)
-    return SmcBarrier::kHybrid | SmcBarrier::kDataRelease | SmcBarrier::kPadded | SmcBarrier::kBatch;
+    *flags = SmcBarrier::kHybrid | SmcBarrier::kDataRelease | SmcBarrier::kPadded | SmcBarrier::kBatch;
+    return role == GGML_SMC_BARRIER_MAIN;
 #else
-    return SmcBarrier::kNumaPage | SmcBarrier::kAuto;
+    *flags = role == GGML_SMC_BARRIER_SERIAL ? SmcBarrier::kHybrid | SmcBarrier::kPadded
+                                             : SmcBarrier::kNumaPage | SmcBarrier::kAuto;
+    return true;
 #endif
 }
 
@@ -46,10 +62,10 @@ static int ggml_smc_node_of(int cpu) {
     return node;
 }
 
-struct ggml_smc_barrier * ggml_smc_barrier_new(int n, const int * cpus) {
-    unsigned flags = ggml_smc_barrier_default_flags();
-    if (const char * env = getenv("GGML_SMC_BARRIER_FLAGS")) {
-        flags = (unsigned) strtoul(env, NULL, 0);
+struct ggml_smc_barrier * ggml_smc_barrier_new(int n, const int * cpus, enum ggml_smc_barrier_role role) {
+    unsigned flags = 0;
+    if (!ggml_smc_barrier_layout(role, &flags)) {
+        return NULL;
     }
 
     std::vector<int> groups;

@@ -509,8 +509,9 @@ struct ggml_threadpool {
     atomic_int GGML_CACHE_ALIGN current_chunk; // currently processing chunk during Mat_Mul, shared between all the threads.
 
 #ifdef GGML_USE_CPU_SMC_BARRIER
-    struct ggml_smc_barrier * smc; // SMC barrier for smc_n threads, NULL: use the atomic barrier
-    int smc_n;                     // thread count smc was built for (0: not built yet)
+    struct ggml_smc_barrier * smc;        // SMC barrier for smc_n threads, NULL: use the atomic barrier
+    struct ggml_smc_barrier * smc_serial; // for serial barriers, NULL: they use smc
+    int smc_n;                            // thread count smc was built for (0: not built yet)
 #endif
 
 #ifdef GGML_USE_CPU_BARRIER_STATS
@@ -600,29 +601,72 @@ struct ggml_state {
 static struct ggml_state g_state = {0};
 
 #if defined(GGML_USE_CPU_SMC_BARRIER) || defined(GGML_USE_CPU_BARRIER_STATS)
+#define GGML_CPU_BARRIER_ROLES
+
 // index of the calling thread in its threadpool, set by ggml_graph_compute_thread;
 // ggml_barrier callers only pass the threadpool
 static _Thread_local int ggml_cpu_ith;
+
+// whether the calling thread is inside an op (internal barriers), and whether the
+// barriers after and inside the current node are serial (see ggml_cpu_barrier_serial_after)
+static _Thread_local bool ggml_cpu_in_op;
+static _Thread_local bool ggml_cpu_serial_after;
+static _Thread_local bool ggml_cpu_serial_inside;
+
+// A barrier is serial when one thread did all the work before it and the others only
+// wait for it (serial -> broadcast). With one token (decode), ops that split their rows
+// across threads run on thread 0 alone.
+static bool ggml_cpu_barrier_serial_after(const struct ggml_tensor * node) {
+    switch (node->op) {
+        case GGML_OP_ADD:
+        case GGML_OP_SUB:
+        case GGML_OP_MUL:
+        case GGML_OP_DIV:
+        case GGML_OP_SCALE:
+        case GGML_OP_UNARY:
+        case GGML_OP_GLU:
+        case GGML_OP_NORM:
+        case GGML_OP_RMS_NORM:
+        case GGML_OP_CPY:
+        case GGML_OP_DUP:
+        case GGML_OP_CONT:
+            return ggml_nrows(node) == 1;
+        case GGML_OP_SET_ROWS:
+            return node->src[0]->ne[1] == 1;             // split by source rows
+        case GGML_OP_GET_ROWS:
+            return ggml_nelements(node->src[1]) == 1;    // split by indices
+        default:
+            return false;
+    }
+}
+
+// the internal barrier of a matmul with one src1 row follows its quantization by thread 0
+static bool ggml_cpu_barrier_serial_inside(const struct ggml_tensor * node) {
+    return node->op == GGML_OP_MUL_MAT && ggml_nrows(node->src[1]) == 1;
+}
 #endif
 
 #ifdef GGML_USE_CPU_BARRIER_STATS
-// node being computed by the calling thread, and whether it is inside the op (internal barriers)
-static _Thread_local int  ggml_cpu_stats_node;
-static _Thread_local int  ggml_cpu_stats_op;
-static _Thread_local bool ggml_cpu_stats_in_op;
+// node being computed by the calling thread
+static _Thread_local int ggml_cpu_stats_node;
+static _Thread_local int ggml_cpu_stats_op;
 #endif
 
-static inline void ggml_barrier_impl(struct ggml_threadpool * tp, int n_threads) {
+static inline void ggml_barrier_impl(struct ggml_threadpool * tp, int n_threads, bool serial) {
 #ifdef GGML_USE_OPENMP
     UNUSED(tp);
     UNUSED(n_threads);
+    UNUSED(serial);
     #pragma omp barrier
 #else
 #ifdef GGML_USE_CPU_SMC_BARRIER
-    if (tp->smc) {
-        ggml_smc_barrier_wait(tp->smc, ggml_cpu_ith);
+    struct ggml_smc_barrier * smc = serial && tp->smc_serial ? tp->smc_serial : tp->smc;
+    if (smc) {
+        ggml_smc_barrier_wait(smc, ggml_cpu_ith);
         return;
     }
+#else
+    UNUSED(serial);
 #endif
 
     int n_passed = atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed);
@@ -660,20 +704,26 @@ void ggml_barrier(struct ggml_threadpool * tp) {
         return;
     }
 
+#ifdef GGML_CPU_BARRIER_ROLES
+    const bool serial = ggml_cpu_in_op ? ggml_cpu_serial_inside : ggml_cpu_serial_after;
+#else
+    const bool serial = false;
+#endif
+
 #ifdef GGML_USE_CPU_BARRIER_STATS
     struct ggml_barrier_stats * stats = tp->stats;
     if (stats && stats->active) {
         const uint64_t arrive = ggml_barrier_stats_now();
-        ggml_barrier_impl(tp, n_threads);
+        ggml_barrier_impl(tp, n_threads, serial);
         const uint64_t leave = ggml_barrier_stats_now();
         ggml_barrier_stats_record(stats, ggml_cpu_ith,
-            ggml_cpu_stats_in_op ? GGML_BARRIER_STATS_INTERNAL : GGML_BARRIER_STATS_NODE,
-            ggml_cpu_stats_node, ggml_cpu_stats_op, arrive, leave);
+            ggml_cpu_in_op ? GGML_BARRIER_STATS_INTERNAL : GGML_BARRIER_STATS_NODE,
+            ggml_cpu_stats_node, ggml_cpu_stats_op, serial, arrive, leave);
         return;
     }
 #endif
 
-    ggml_barrier_impl(tp, n_threads);
+    ggml_barrier_impl(tp, n_threads, serial);
 }
 
 void ggml_threadpool_chunk_set(struct ggml_threadpool * tp, int value) {
@@ -2978,6 +3028,7 @@ void ggml_threadpool_free(struct ggml_threadpool* threadpool) {
 
 #ifdef GGML_USE_CPU_SMC_BARRIER
     ggml_smc_barrier_free(threadpool->smc);
+    ggml_smc_barrier_free(threadpool->smc_serial);
 #endif
 
 #ifdef GGML_USE_CPU_BARRIER_STATS
@@ -3326,8 +3377,11 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     const struct ggml_cgraph * cgraph = tp->cgraph;
     const struct ggml_cplan  * cplan  = tp->cplan;
 
-#if defined(GGML_USE_CPU_SMC_BARRIER) || defined(GGML_USE_CPU_BARRIER_STATS)
-    ggml_cpu_ith = state->ith;
+#ifdef GGML_CPU_BARRIER_ROLES
+    ggml_cpu_ith           = state->ith;
+    ggml_cpu_in_op         = false;
+    ggml_cpu_serial_after  = false;
+    ggml_cpu_serial_inside = false;
 #endif
 
 #ifdef GGML_USE_CPU_BARRIER_STATS
@@ -3336,7 +3390,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     }
     if (tp->stats && tp->stats->active) {
         const uint64_t t = ggml_barrier_stats_now();
-        ggml_barrier_stats_record(tp->stats, state->ith, GGML_BARRIER_STATS_START, -1, GGML_OP_NONE, t, t);
+        ggml_barrier_stats_record(tp->stats, state->ith, GGML_BARRIER_STATS_START, -1, GGML_OP_NONE, false, t, t);
     }
 #endif
 
@@ -3373,10 +3427,14 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             continue;
         }
 
+#ifdef GGML_CPU_BARRIER_ROLES
+        ggml_cpu_in_op         = true;
+        ggml_cpu_serial_after  = ggml_cpu_barrier_serial_after(node);
+        ggml_cpu_serial_inside = ggml_cpu_barrier_serial_inside(node);
+#endif
 #ifdef GGML_USE_CPU_BARRIER_STATS
-        ggml_cpu_stats_node  = node_n;
-        ggml_cpu_stats_op    = node->op;
-        ggml_cpu_stats_in_op = true;
+        ggml_cpu_stats_node = node_n;
+        ggml_cpu_stats_op   = node->op;
 #endif
 
         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
@@ -3388,8 +3446,8 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             ggml_compute_forward(&params, node);
         }
 
-#ifdef GGML_USE_CPU_BARRIER_STATS
-        ggml_cpu_stats_in_op = false;
+#ifdef GGML_CPU_BARRIER_ROLES
+        ggml_cpu_in_op = false;
 #endif
 
         if (state->ith == 0 && cplan->abort_callback &&
@@ -3566,6 +3624,7 @@ static void ggml_threadpool_smc_prepare(struct ggml_threadpool * tp, int n_threa
     }
 
     ggml_smc_barrier_free(tp->smc);
+    ggml_smc_barrier_free(tp->smc_serial);
     tp->smc_n = n_threads;
 
     // CPU of each worker, if every worker is pinned to exactly one (--cpu-strict)
@@ -3589,10 +3648,12 @@ static void ggml_threadpool_smc_prepare(struct ggml_threadpool * tp, int n_threa
         warned = true;
     }
 
-    tp->smc = ggml_smc_barrier_new(n_threads, pinned ? cpus : NULL);
-    if (tp->smc) {
-        GGML_LOG_DEBUG("%s: SMC barrier for %d threads, flags 0x%x\n", __func__, n_threads, ggml_smc_barrier_flags(tp->smc));
-    }
+    // the two barriers are independent: every thread makes the same choice at each
+    // barrier, so each one is still called the same number of times by every thread
+    tp->smc        = ggml_smc_barrier_new(n_threads, pinned ? cpus : NULL, GGML_SMC_BARRIER_MAIN);
+    tp->smc_serial = ggml_smc_barrier_new(n_threads, pinned ? cpus : NULL, GGML_SMC_BARRIER_SERIAL);
+    GGML_LOG_DEBUG("%s: SMC barriers for %d threads, main flags 0x%x, serial flags 0x%x\n", __func__, n_threads,
+        tp->smc ? ggml_smc_barrier_flags(tp->smc) : 0, tp->smc_serial ? ggml_smc_barrier_flags(tp->smc_serial) : 0);
 }
 #endif
 
@@ -3612,6 +3673,7 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
         threadpool->current_chunk    = 0;
 #ifdef GGML_USE_CPU_SMC_BARRIER
         threadpool->smc              = NULL;
+        threadpool->smc_serial       = NULL;
         threadpool->smc_n            = 0;
 #endif
 #ifdef GGML_USE_CPU_BARRIER_STATS

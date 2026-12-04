@@ -89,11 +89,11 @@ void ggml_barrier_stats_free(struct ggml_barrier_stats * s) {
     if (!f) {
         GGML_LOG_WARN("%s: cannot write %s\n", __func__, path);
     } else {
-        fprintf(f, "graph,tid,kind,node,op,arrive_ns,leave_ns\n");
+        fprintf(f, "graph,tid,kind,node,op,serial,arrive_ns,leave_ns\n");
         // kickoffs: tid -1, node = thread count
         for (int g = 0; g < s->graphs && g <= s->graph - s->skip; g++) {
             const double t = ((double) s->kick[g] - (double) base) * tick_ns;
-            fprintf(f, "%d,-1,kick,%d,NONE,%.1f,%.1f\n", g + s->skip, s->kick_nth[g], t, t);
+            fprintf(f, "%d,-1,kick,%d,NONE,0,%.1f,%.1f\n", g + s->skip, s->kick_nth[g], t, t);
         }
         static const char * kinds[] = { "start", "node", "internal" };
         int64_t dropped = 0;
@@ -102,8 +102,8 @@ void ggml_barrier_stats_free(struct ggml_barrier_stats * s) {
             dropped += th->dropped;
             for (int64_t j = 0; j < th->n; j++) {
                 const struct ggml_barrier_stats_rec * r = &th->rec[j];
-                fprintf(f, "%d,%d,%s,%d,%s,%.1f,%.1f\n", r->graph, i, kinds[r->kind], r->node,
-                        r->op < GGML_OP_COUNT ? ggml_op_name((enum ggml_op) r->op) : "NONE",
+                fprintf(f, "%d,%d,%s,%d,%s,%d,%.1f,%.1f\n", r->graph, i, kinds[r->kind], r->node,
+                        r->op < GGML_OP_COUNT ? ggml_op_name((enum ggml_op) r->op) : "NONE", r->serial,
                         ((double) r->arrive - (double) base) * tick_ns, ((double) r->leave - (double) base) * tick_ns);
             }
         }

@@ -32,7 +32,10 @@ usage: $0 -B BASE_BUILD -S SMC_BUILD -m MODEL[,MODEL] [options]
   -m LIST     models (.gguf), comma-separated; check uses the first
   -t LIST     thread counts (default: 1,2,4,... up to the CPU count, plus the CPU count)
   -c CPUS     CPU list to pin to, e.g. 0-15 or 0,2,4 (default: one CPU per physical core)
-  -L LIST     SMC layouts: default and/or GGML_SMC_BARRIER_FLAGS values (default: default)
+  -L LIST     SMC layouts (default: default). MAIN runs one barrier, MAIN/SERIAL adds the
+              one for serial barriers; each is a GGML_SMC_BARRIER_FLAGS /
+              GGML_SMC_BARRIER_SERIAL_FLAGS value or "default" (the build's default),
+              e.g. default, 0x81, default/0x81, default/default
   -k LIST     steps: barrier,tg,pp,check,stats (default: barrier,tg,pp,check)
   -r N        llama-bench repetitions (default: 10)
   -n N        tokens generated for tg and check (default: 128)
@@ -108,7 +111,7 @@ mask_for() {
 # run configurations: "name dir layout"; layout "-" is the stock barrier
 configs=("base $base -")
 for l in ${layouts//,/ }; do
-    configs+=("smc-$l $smc $l")
+    configs+=("smc-${l//\//+} $smc $l")  # names become file names: no "/"
 done
 
 for dir in "$base" "$smc"; do
@@ -117,14 +120,18 @@ for dir in "$base" "$smc"; do
     done
 done
 
-# run a command under a configuration's barrier layout
+# run a command under a configuration's barrier layout: MAIN or MAIN/SERIAL; without
+# "/SERIAL" the serial barrier is off, so a plain layout is a single barrier
 run_cfg() {
     local layout=$1; shift
-    if [[ $layout == - || $layout == default ]]; then
-        env -u GGML_SMC_BARRIER_FLAGS "$@"
-    else
-        GGML_SMC_BARRIER_FLAGS=$layout "$@"
+    local main=${layout%%/*} serial=off
+    [[ $layout == */* ]] && serial=${layout#*/}
+    local -a vars=(-u GGML_SMC_BARRIER_FLAGS -u GGML_SMC_BARRIER_SERIAL_FLAGS)
+    if [[ $layout != - ]]; then
+        [[ $main == default ]] || vars+=("GGML_SMC_BARRIER_FLAGS=$main")
+        [[ $serial == default ]] || vars+=("GGML_SMC_BARRIER_SERIAL_FLAGS=$serial")
     fi
+    env "${vars[@]}" "$@"
 }
 
 out=${out:-smc-bench-$(hostname -s)-$(date +%Y%m%dT%H%M%S)}

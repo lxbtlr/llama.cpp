@@ -37,6 +37,7 @@ struct ggml_barrier_stats_rec {
     int32_t  node;
     uint16_t op;
     uint8_t  kind;
+    uint8_t  serial; // the barrier was classified serial (one thread worked before it)
 };
 
 struct ggml_barrier_stats_thread {
@@ -84,7 +85,7 @@ static inline uint64_t ggml_barrier_stats_now(void) {
 }
 
 static inline void ggml_barrier_stats_record(struct ggml_barrier_stats * s, int ith, int kind, int node, int op,
-                                             uint64_t arrive, uint64_t leave) {
+                                             bool serial, uint64_t arrive, uint64_t leave) {
     struct ggml_barrier_stats_thread * t = &s->threads[ith];
     if (!t->rec || t->n == s->cap) {
         t->dropped++;
@@ -101,6 +102,7 @@ static inline void ggml_barrier_stats_record(struct ggml_barrier_stats * s, int 
     r->node   = node;
     r->op     = (uint16_t) op;
     r->kind   = (uint8_t) kind;
+    r->serial = serial;
 }
 
 #ifdef __cplusplus
