@@ -43,7 +43,8 @@ struct ggml_barrier_stats_thread {
     struct ggml_barrier_stats_rec * rec;
     int64_t                         n;
     int64_t                         dropped;
-    char                            pad[40];
+    int32_t                         graph; // graph of the thread's latest start record
+    char                            pad[36];
 };
 
 struct ggml_barrier_stats {
@@ -91,7 +92,11 @@ static inline void ggml_barrier_stats_record(struct ggml_barrier_stats * s, int 
     struct ggml_barrier_stats_rec * r = &t->rec[t->n++];
     r->arrive = arrive;
     r->leave  = leave;
-    r->graph  = s->graph;
+    if (kind == GGML_BARRIER_STATS_START) {
+        // s->graph can move on to the next graph before a slow thread records its final barrier
+        t->graph = s->graph;
+    }
+    r->graph  = t->graph;
     r->node   = node;
     r->op     = (uint16_t) op;
     r->kind   = (uint8_t) kind;

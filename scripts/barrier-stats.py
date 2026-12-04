@@ -22,14 +22,20 @@ from collections import defaultdict
 def load(path):
     kicks = {}  # graph -> (t, n_threads)
     recs = defaultdict(lambda: defaultdict(list))  # graph -> tid -> [(kind, node, op, arrive, leave)]
+    cur = {}    # tid -> graph of its latest start record
     with open(path) as f:
         for r in csv.DictReader(f):
             g = int(r["graph"])
             a, l = float(r["arrive_ns"]), float(r["leave_ns"])
             if r["kind"] == "kick":
                 kicks[g] = (a, int(r["node"]))
-            else:
-                recs[g][int(r["tid"])].append((r["kind"], int(r["node"]), r["op"], a, l))
+                continue
+            # a thread's records are in order and each graph starts with its start record;
+            # the stored graph of a late final barrier can already be the next graph's
+            tid = int(r["tid"])
+            if r["kind"] == "start":
+                cur[tid] = g
+            recs[cur.get(tid, g)][tid].append((r["kind"], int(r["node"]), r["op"], a, l))
     return kicks, recs
 
 
