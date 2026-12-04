@@ -44,8 +44,7 @@ struct ggml_barrier_stats_thread {
     int64_t                         n;
     int64_t                         dropped;
     int32_t                         graph; // graph of the thread's latest start record
-    char                            pad[36];
-};
+} __attribute__((aligned(64)));
 
 struct ggml_barrier_stats {
     bool     active; // the current graph is recorded (written by the main thread before the kickoff)
@@ -69,6 +68,8 @@ void ggml_barrier_stats_free(struct ggml_barrier_stats * s);
 
 // main thread, before waking the workers for a new graph
 void ggml_barrier_stats_graph_begin(struct ggml_barrier_stats * s, int n_threads);
+// each thread, at the start of every graph: allocates its record buffer on first use
+void ggml_barrier_stats_thread_init(struct ggml_barrier_stats * s, int ith);
 
 static inline uint64_t ggml_barrier_stats_now(void) {
 #if defined(__x86_64__)
@@ -85,7 +86,7 @@ static inline uint64_t ggml_barrier_stats_now(void) {
 static inline void ggml_barrier_stats_record(struct ggml_barrier_stats * s, int ith, int kind, int node, int op,
                                              uint64_t arrive, uint64_t leave) {
     struct ggml_barrier_stats_thread * t = &s->threads[ith];
-    if (t->n == s->cap) {
+    if (!t->rec || t->n == s->cap) {
         t->dropped++;
         return;
     }

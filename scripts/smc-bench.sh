@@ -244,12 +244,26 @@ if has_step stats; then
             prefix="$out/stats/$name-t$t"
             GGML_BARRIER_STATS=$prefix run_cfg "$layout" "$dir/bin/llama-bench" -m "$model" -t "$t" \
                 -C "$(mask_for "$t")" --cpu-strict 1 --poll "$poll" -r 1 -p 0 -n "$n_stats" -o csv \
-                > /dev/null 2>> "$out/stats.log"
+                > "$prefix.bench.csv" 2>> "$out/stats.log"
             csv=$(ls "$prefix"-*.csv)
             [[ $(echo "$csv" | wc -l) == 1 ]] || { echo "error: expected one stats file for $prefix" >&2; exit 1; }
             specs+=("$name=$csv")
         done
-        python3 "$(dirname "$0")/barrier-stats.py" "${specs[@]}" > "$out/stats-t$t.md" 2>> "$out/stats.log"
+        {
+            python3 "$(dirname "$0")/barrier-stats.py" "${specs[@]}" 2>> "$out/stats.log"
+            # throughput of the instrumented runs, to compare with an uninstrumented tg run
+            echo "## Tokens/s of the instrumented runs (tg$n_stats, 1 repetition)"
+            echo
+            echo "| config | tokens/s |"
+            echo "|---|---|"
+            for cfg in "${configs[@]}"; do
+                read -r name dir layout <<< "$cfg"
+                awk -v cfg="$name" 'NR == 1 { n = split($0, h, ","); for (i = 1; i <= n; i++) col[h[i]] = i; next }
+                    { split(substr($0, 2, length($0) - 2), f, "\",\""); printf "| %s | %.2f |\n", cfg, f[col["avg_ts"]] }' \
+                    "$out/stats/$name-t$t.bench.csv"
+            done
+            echo
+        } > "$out/stats-t$t.md"
     done
 fi
 

@@ -3331,6 +3331,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 #endif
 
 #ifdef GGML_USE_CPU_BARRIER_STATS
+    if (tp->stats) {
+        ggml_barrier_stats_thread_init(tp->stats, state->ith);
+    }
     if (tp->stats && tp->stats->active) {
         const uint64_t t = ggml_barrier_stats_now();
         ggml_barrier_stats_record(tp->stats, state->ith, GGML_BARRIER_STATS_START, -1, GGML_OP_NONE, t, t);

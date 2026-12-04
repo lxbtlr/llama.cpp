@@ -37,17 +37,27 @@ struct ggml_barrier_stats * ggml_barrier_stats_new(int n_threads) {
     s->cap       = (int64_t) s->graphs * GGML_BARRIER_STATS_PER_GRAPH;
     s->kick      = calloc(s->graphs, sizeof(*s->kick));
     s->kick_nth  = calloc(s->graphs, sizeof(*s->kick_nth));
-    s->threads   = calloc(n_threads, sizeof(*s->threads));
-    for (int i = 0; i < n_threads; i++) {
-        s->threads[i].rec = malloc(s->cap * sizeof(struct ggml_barrier_stats_rec));
-        // touch the buffer now so page faults stay out of the measured barriers
-        memset(s->threads[i].rec, 0, s->cap * sizeof(struct ggml_barrier_stats_rec));
-    }
+    // one cache line per thread; the record buffers are allocated by their threads
+    // (ggml_barrier_stats_thread_init), so they are local to each thread's NUMA node
+    const size_t threads_size = ((n_threads * sizeof(*s->threads)) + 63) & ~(size_t) 63;
+    s->threads   = aligned_alloc(64, threads_size);
+    memset(s->threads, 0, threads_size);
     snprintf(s->prefix, sizeof(s->prefix), "%s", prefix);
 
     s->t0_ns = ggml_barrier_stats_mono_ns();
     s->t0    = ggml_barrier_stats_now();
     return s;
+}
+
+void ggml_barrier_stats_thread_init(struct ggml_barrier_stats * s, int ith) {
+    struct ggml_barrier_stats_thread * t = &s->threads[ith];
+    if (t->rec) {
+        return;
+    }
+    t->rec = malloc(s->cap * sizeof(struct ggml_barrier_stats_rec));
+    // first touch by the owning thread, before the recorded graphs, so page faults and
+    // remote writes stay out of the measured barriers
+    memset(t->rec, 0, s->cap * sizeof(struct ggml_barrier_stats_rec));
 }
 
 void ggml_barrier_stats_graph_begin(struct ggml_barrier_stats * s, int n_threads) {
