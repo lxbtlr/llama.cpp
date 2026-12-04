@@ -32,6 +32,11 @@ asmjit=$ROOT/deps/asmjit-$arch
 base=$ROOT/build/$host-base
 smc=$ROOT/build/$host-smc
 
+# AsmJit needs CMake >= 3.24; a newer CMake for this architecture can go in ROOT/deps/cmake-<arch>
+if [[ -x $ROOT/deps/cmake-$arch/bin/cmake ]]; then
+    PATH=$ROOT/deps/cmake-$arch/bin:$PATH
+fi
+
 log() { echo "[$(date +%H:%M:%S) $host] $*" >&2; }
 
 setup_asmjit() {
@@ -48,10 +53,12 @@ setup_asmjit() {
     local tmp=$ROOT/deps/.asmjit-$arch-$host
     rm -rf "$tmp" "$tmp-build"
     log "building asmjit-$arch"
-    cmake -S "$asmjit_src" -B "$tmp-build" -DASMJIT_STATIC=ON -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_INSTALL_PREFIX="$tmp" > "$tmp-build.log" 2>&1
-    cmake --build "$tmp-build" -j "$jobs" >> "$tmp-build.log" 2>&1
-    cmake --install "$tmp-build" >> "$tmp-build.log" 2>&1
+    {
+        cmake -S "$asmjit_src" -B "$tmp-build" -DASMJIT_STATIC=ON -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_INSTALL_PREFIX="$tmp" &&
+        cmake --build "$tmp-build" -j "$jobs" &&
+        cmake --install "$tmp-build"
+    } > "$tmp-build.log" 2>&1 || { tail -20 "$tmp-build.log" >&2; exit 1; }
     if mv -T "$tmp" "$asmjit" 2>/dev/null; then
         log "installed $asmjit"
     else
