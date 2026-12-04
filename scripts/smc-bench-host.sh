@@ -12,6 +12,7 @@
 #   ROOT/results/<host>-<time>/    smc-bench.sh output
 #
 # usage: smc-bench-host.sh setup
+#        smc-bench-host.sh submit NODE [smc-bench.sh options]   (exclusive Slurm job running "run" on NODE)
 #        smc-bench-host.sh run [smc-bench.sh options, e.g. -t 2,4,8 -L default,0x81]
 #
 # ROOT defaults to the parent of this repo; MODELS (comma-separated) to every
@@ -88,8 +89,18 @@ case ${1:-} in
         setup_build "$smc" -DGGML_CPU_SMC_BARRIER=ON -DGGML_CPU_SMC_ASMJIT_ROOT="$asmjit"
         log "setup done: $base $smc"
         ;;
+    submit)
+        # run on NODE as an exclusive Slurm job (whole node, all memory)
+        shift
+        node=${1:?usage: smc-bench-host.sh submit NODE [smc-bench.sh options]}; shift
+        mkdir -p "$ROOT/results"
+        sbatch --exclusive --mem=0 --nodelist="$node" --partition="${PARTITION:-cheese}" \
+            --job-name="smc-bench-$node" --output="$ROOT/results/slurm-%x-%j.out" \
+            --wrap="$(printf '%q ' "$repo/scripts/smc-bench-host.sh" run "$@")"
+        ;;
     run)
         shift
+        log "slurm job ${SLURM_JOB_ID:-none}, $(nproc) cpus usable: $(taskset -cp $$ | sed 's/.*: //')"
         if [[ -z ${MODELS:-} ]]; then
             MODELS=$(ls -S -r "$ROOT"/models/*.gguf | paste -sd, -)
         fi
