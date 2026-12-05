@@ -42,24 +42,32 @@ usage: $0 -B BASE_BUILD -S SMC_BUILD -m MODEL[,MODEL] [options]
   -p N        prompt tokens for pp (default: 512)
   -R N        test-barrier rounds (default: 200)
   -P N        threadpool poll level (default: 50, the llama-bench default)
+  -M MODE     model memory placement: none (default: mmap, the page cache wherever the
+              file was first read) or interleave (read into memory, -lm none, interleaved
+              over the NUMA nodes of the run's CPUs with numactl: the same every run)
   -o DIR      output directory (default: smc-bench-<host>-<time>)
 EOF
     exit 1
 }
 
 base= smc= models= threads= cpus= layouts=default steps=barrier,tg,pp,check
-reps=10 n_gen=128 n_prompt=512 rounds=200 poll=50 out=
+reps=10 n_gen=128 n_prompt=512 rounds=200 poll=50 mem_mode=none out=
 
-while getopts "B:S:m:t:c:L:k:r:n:p:R:P:o:h" opt; do
+while getopts "B:S:m:t:c:L:k:r:n:p:R:P:M:o:h" opt; do
     case $opt in
         B) base=$OPTARG ;;   S) smc=$OPTARG ;;     m) models=$OPTARG ;;
         t) threads=$OPTARG ;; c) cpus=$OPTARG ;;   L) layouts=$OPTARG ;;
         k) steps=$OPTARG ;;  r) reps=$OPTARG ;;    n) n_gen=$OPTARG ;;
         p) n_prompt=$OPTARG ;; R) rounds=$OPTARG ;; P) poll=$OPTARG ;;
-        o) out=$OPTARG ;;    *) usage ;;
+        M) mem_mode=$OPTARG ;; o) out=$OPTARG ;;   *) usage ;;
     esac
 done
 [[ -n $base && -n $smc && -n $models ]] || usage
+case $mem_mode in
+    none) ;;
+    interleave) command -v numactl > /dev/null || { echo "error: -M interleave needs numactl" >&2; exit 1; } ;;
+    *) usage ;;
+esac
 
 has_step() { [[ ",$steps," == *",$1,"* ]]; }
 
@@ -94,6 +102,21 @@ done
 
 # first t CPUs of the list, comma-separated
 cpus_for() { local IFS=,; echo "${cpu_list[*]:0:$1}"; }
+
+# model memory placement for a run on the first t CPUs (-M): sets mem (command prefix)
+# and load (llama.cpp load-mode arguments)
+declare -A node_of
+while IFS=, read -r c _ n; do node_of[$c]=${n:-0}; done < <(lscpu -p=CPU,CORE,NODE | grep -v '^#')
+mem_for() {
+    mem=() load=()
+    [[ $mem_mode == interleave ]] || return 0
+    local c nodes=
+    for c in "${cpu_list[@]:0:$1}"; do
+        [[ ",$nodes," == *",${node_of[$c]},"* ]] || nodes+=${nodes:+,}${node_of[$c]}
+    done
+    mem=(numactl "--interleave=$nodes")
+    load=(-lm none)
+}
 
 # first t CPUs of the list as a hex mask of any width (for llama-bench / llama-completion -C)
 mask_for() {
@@ -144,7 +167,7 @@ mkdir -p "$out"
     echo "threads: $threads"
     echo "layouts: $layouts"
     echo "models: $models"
-    echo "reps: $reps n_gen: $n_gen n_prompt: $n_prompt rounds: $rounds poll: $poll"
+    echo "reps: $reps n_gen: $n_gen n_prompt: $n_prompt rounds: $rounds poll: $poll memory: $mem_mode"
     for dir in "$base" "$smc"; do
         echo "build $dir: $(grep -E '^(GGML_OPENMP|GGML_CPU_SMC_BARRIER|CMAKE_BUILD_TYPE|GGML_NATIVE):' "$dir/CMakeCache.txt" 2>/dev/null | tr '\n' ' ')"
     done
@@ -176,8 +199,9 @@ fi
 
 bench() {
     local name=$1 dir=$2 layout=$3 model=$4 t=$5; shift 5
-    run_cfg "$layout" "$dir/bin/llama-bench" -m "$model" -t "$t" -C "$(mask_for "$t")" --cpu-strict 1 \
-        --poll "$poll" -r "$reps" -o csv "$@" 2>> "$out/bench.log" |
+    mem_for "$t"
+    run_cfg "$layout" "${mem[@]}" "$dir/bin/llama-bench" -m "$model" -t "$t" -C "$(mask_for "$t")" --cpu-strict 1 \
+        --poll "$poll" -r "$reps" -o csv "${load[@]}" "$@" 2>> "$out/bench.log" |
         awk -v cfg="$name" -v hdr="$hdr_done" 'NR == 1 { if (!hdr) print "config," $0; next } { print "\"" cfg "\"," $0 }'
     hdr_done=1
 }
@@ -215,8 +239,9 @@ if has_step check; then
             read -r name dir layout <<< "$cfg"
             log "check $name t=$t"
             txt="$out/check-$name-t$t.txt"
-            run_cfg "$layout" "$dir/bin/llama-completion" -m "$model" -p "$prompt" -n "$n_gen" \
-                --temp 0 -s 1 -no-cnv -t "$t" -C "$(mask_for "$t")" --cpu-strict 1 --poll "$poll" \
+            mem_for "$t"
+            run_cfg "$layout" "${mem[@]}" "$dir/bin/llama-completion" -m "$model" -p "$prompt" -n "$n_gen" \
+                --temp 0 -s 1 -no-cnv -t "$t" -C "$(mask_for "$t")" --cpu-strict 1 --poll "$poll" "${load[@]}" \
                 < /dev/null > "$txt" 2>> "$out/check.log"
             if [[ -z $ref ]]; then
                 ref=$txt
@@ -249,8 +274,9 @@ if has_step stats; then
             read -r name dir layout <<< "$cfg"
             log "stats $name t=$t"
             prefix="$out/stats/$name-t$t"
-            GGML_BARRIER_STATS=$prefix run_cfg "$layout" "$dir/bin/llama-bench" -m "$model" -t "$t" \
-                -C "$(mask_for "$t")" --cpu-strict 1 --poll "$poll" -r 1 -p 0 -n "$n_stats" -o csv \
+            mem_for "$t"
+            GGML_BARRIER_STATS=$prefix run_cfg "$layout" "${mem[@]}" "$dir/bin/llama-bench" -m "$model" -t "$t" \
+                -C "$(mask_for "$t")" --cpu-strict 1 --poll "$poll" -r 1 -p 0 -n "$n_stats" -o csv "${load[@]}" \
                 > "$prefix.bench.csv" 2>> "$out/stats.log"
             csv=$(ls "$prefix"-*.csv)
             [[ $(echo "$csv" | wc -l) == 1 ]] || { echo "error: expected one stats file for $prefix" >&2; exit 1; }
@@ -279,7 +305,7 @@ fi
 {
     echo "# SMC barrier vs stock barrier: $(hostname -s)"
     echo
-    echo "CPUs: ${cpu_list[*]}"
+    echo "CPUs: ${cpu_list[*]}; model memory: $mem_mode"
     echo
 
     if [[ -s $out/barrier.csv ]]; then
